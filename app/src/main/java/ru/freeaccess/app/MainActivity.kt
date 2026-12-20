@@ -1,230 +1,150 @@
 package ru.freeaccess.app
 
 import android.app.Activity
-import android.content.Intent
-import android.net.Uri
+import android.net.VpnService
 import android.os.Bundle
-import android.view.Gravity
-import android.view.ViewGroup
+import android.content.Intent
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import com.wireguard.android.backend.Backend
-import com.wireguard.android.backend.BackendException
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private val executor = Executors.newSingleThreadExecutor()
+
+    private lateinit var backend: GoBackend
     private lateinit var status: TextView
-    private lateinit var configText: EditText
-    private lateinit var connectButton: Button
-    private var backend: Backend? = null
-    private var activeTunnel: AppTunnel? = null
-    private var isUp = false
+
+    private var pendingConfig: Config? = null
+
+    private val tunnel = object : Tunnel {
+        override fun getName() = "FreeAccess"
+
+        override fun onStateChange(newState: Tunnel.State) {
+        }
+    }
 
     companion object {
-        private const val REQUEST_VPN_PERMISSION = 501
+        private const val REQUEST_CONFIG = 100
+        private const val REQUEST_VPN = 101
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         backend = GoBackend(this)
 
-        val root = LinearLayout(this).apply {
+        val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(28, 36, 28, 24)
-            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(32, 48, 32, 32)
         }
-
-        root.addView(TextView(this).apply {
-            text = "FreeAccess 2.0"
-            textSize = 28f
-            gravity = Gravity.CENTER
-        }, matchWrap())
-
-        root.addView(TextView(this).apply {
-            text = "VPN-клиент WireGuard"
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 20)
-        }, matchWrap())
 
         status = TextView(this).apply {
-            text = "Статус: отключено"
-            textSize = 17f
-            gravity = Gravity.CENTER
-            setPadding(0, 12, 0, 16)
+            text = "FreeAccess готов"
+            textSize = 22f
         }
-        root.addView(status, matchWrap())
 
-        configText = EditText(this).apply {
-            hint = "Вставьте сюда конфигурацию WireGuard"
-            minLines = 8
-            gravity = Gravity.TOP or Gravity.START
-            textSize = 13f
-            setTextIsSelectable(true)
-        }
-        root.addView(configText, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-
-        root.addView(Button(this).apply {
-            text = "Импортировать файл .conf"
+        val importButton = Button(this).apply {
+            text = "Выбрать конфигурацию"
             setOnClickListener {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
                 }
-                startActivityForResult(intent, 502)
+                startActivityForResult(intent, REQUEST_CONFIG)
             }
-        }, matchWrap())
+        }
 
-        connectButton = Button(this).apply {
+        val connectButton = Button(this).apply {
             text = "Подключить"
-            setOnClickListener { onConnectClicked() }
+            setOnClickListener {
+                connectVpn()
+            }
         }
-        root.addView(connectButton, matchWrap())
 
-        root.addView(TextView(this).apply {
-            text = "Нужен действующий файл конфигурации WireGuard (.conf) от доверенного провайдера или администратора сети. В приложении нет встроенных серверов. Не импортируйте неизвестные конфигурации: оператор узла может видеть часть метаданных вашего трафика."
-            textSize = 12f
-            setPadding(0, 18, 0, 0)
-        }, matchWrap())
+        val disconnectButton = Button(this).apply {
+            text = "Отключить"
+            setOnClickListener {
+                disconnectVpn()
+            }
+        }
 
-        setContentView(root)
+        layout.addView(status)
+        layout.addView(importButton)
+        layout.addView(connectButton)
+        layout.addView(disconnectButton)
+
+        setContentView(layout)
     }
 
-    private fun matchWrap() = LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.WRAP_CONTENT
-    )
+    private fun connectVpn() {
+        val config = pendingConfig
 
-    private var pendingConfig: Config? = null
-
-    @Deprecated("Use Activity Result APIs in production")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_VPN_PERMISSION) {
-            if (resultCode == RESULT_OK) pendingConfig?.let { startTunnel(it) }
-            else Toast.makeText(this, "Разрешение VPN не предоставлено", Toast.LENGTH_SHORT).show()
-            pendingConfig = null
+        if (config == null) {
+            Toast.makeText(this, "Сначала выберите конфигурацию", Toast.LENGTH_LONG).show()
             return
         }
-        if (requestCode == 502 && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            try {
-                contentResolver.openInputStream(uri)?.use {
-                    configText.setText(it.bufferedReader().readText())
-                }
-                Toast.makeText(this, "Конфигурация загружена", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Не удалось прочитать файл", Toast.LENGTH_LONG).show()
-            }
+
+        val permission = VpnService.prepare(this)
+
+        if (permission != null) {
+            startActivityForResult(permission, REQUEST_VPN)
+        } else {
+            startTunnel()
         }
     }
 
-    private fun onConnectClicked() {
-        if (isUp) {
-            setStatus("Отключение…")
-            executor.execute {
-                try {
-                    activeTunnel?.let { backend?.setState(it, Tunnel.State.DOWN, null) }
-                    isUp = false
-                    runOnUiThread {
-                        status.text = "Статус: отключено"
-                        connectButton.text = "Подключить"
-                    }
-                } catch (e: Exception) {
-                    showError("Не удалось отключить туннель: ${e.message}")
-                }
-            }
-            return
-        }
-
-        val raw = configText.text.toString().trim()
-        if (raw.isEmpty()) {
-            Toast.makeText(this, "Сначала импортируйте .conf или вставьте конфигурацию", Toast.LENGTH_LONG).show()
-            return
-        }
+    private fun startTunnel() {
+        val config = pendingConfig ?: return
 
         try {
-            val config = Config.parse(raw.byteInputStream())
-            val intent = GoBackend.VpnService.prepare(this)
-            if (intent != null) {
-                pendingConfig = config
-                startActivityForResult(intent, REQUEST_VPN_PERMISSION)
-            } else {
-                startTunnel(config)
-            }
+            backend.setState(tunnel, Tunnel.State.UP, config)
+            status.text = "VPN подключён"
         } catch (e: Exception) {
-            Toast.makeText(this, "Ошибка конфигурации: ${e.message}", Toast.LENGTH_LONG).show()
+            status.text = "Ошибка подключения"
+            Toast.makeText(this, e.message ?: "Ошибка VPN", Toast.LENGTH_LONG).show()
         }
     }
 
-    private var pendingConfig: Config? = null
+    private fun disconnectVpn() {
+        try {
+            backend.setState(tunnel, Tunnel.State.DOWN, null)
+            status.text = "VPN отключён"
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message ?: "Ошибка отключения", Toast.LENGTH_LONG).show()
+        }
+    }
 
-    @Deprecated("Use Activity Result APIs in production")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == REQUEST_VPN_PERMISSION) {
-            if (resultCode == RESULT_OK) pendingConfig?.let { startTunnel(it) }
-            else Toast.makeText(this, "Разрешение VPN не предоставлено", Toast.LENGTH_SHORT).show()
-            pendingConfig = null
-            return
-        }
-        if (requestCode == 502 && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            try {
-                contentResolver.openInputStream(uri)?.use {
-                    configText.setText(it.bufferedReader().readText())
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this, "Не удалось прочитать файл", Toast.LENGTH_LONG).show()
-            }
-            return
-        }
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
         super.onActivityResult(requestCode, resultCode, data)
-    }
 
-    private fun startTunnel(config: Config) {
-        setStatus("Подключение…")
-        executor.execute {
-            try {
-                val tunnel = activeTunnel ?: AppTunnel("FreeAccess")
-                activeTunnel = tunnel
-                backend?.setState(tunnel, Tunnel.State.UP, config)
-                isUp = true
-                runOnUiThread {
-                    status.text = "Статус: подключено"
-                    connectButton.text = "Отключить"
+        if (resultCode != RESULT_OK) return
+
+        when (requestCode) {
+            REQUEST_CONFIG -> {
+                val uri = data?.data ?: return
+
+                try {
+                    contentResolver.openInputStream(uri)?.use { stream ->
+                        pendingConfig = Config.parse(stream)
+                    }
+
+                    status.text = "Конфигурация загружена"
+                } catch (e: Exception) {
+                    status.text = "Ошибка конфигурации"
+                    Toast.makeText(this, e.message ?: "Не удалось прочитать файл", Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) {
-                isUp = false
-                showError("Ошибка подключения: ${e.message}")
+            }
+
+            REQUEST_VPN -> {
+                startTunnel()
             }
         }
-    }
-
-    private fun setStatus(value: String) = runOnUiThread { status.text = value }
-
-    private fun showError(message: String) = runOnUiThread {
-        status.text = "Статус: ошибка"
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-    }
-
-    override fun onDestroy() {
-        executor.shutdown()
-        super.onDestroy()
-    }
-
-    private class AppTunnel(private val tunnelName: String) : Tunnel {
-        override fun getName(): String = tunnelName
-        override fun onStateChange(newState: Tunnel.State) {}
     }
 }
